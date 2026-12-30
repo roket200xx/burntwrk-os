@@ -1,0 +1,213 @@
+name: Build BurntWrk OS
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/build-burntwrk.yml']
+jobs:
+  image:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Write the glass shell
+        run: |
+          cat > shell.py <<'PY'
+          import os, time, math, subprocess, pygame as pg
+
+          pg.display.init(); pg.font.init()
+          screen = pg.display.set_mode((0, 0), pg.FULLSCREEN)
+          W, H = screen.get_size()
+          U = H / 720
+          pg.mouse.set_visible(False)
+
+          def px(v): return int(v * U)
+          fonts = {}
+          def text(s, size, pos, alpha=255):
+              f = fonts.setdefault(size, pg.font.Font(None, px(size)))
+              img = f.render(s, True, (255, 255, 255))
+              img.set_alpha(alpha)
+              screen.blit(img, img.get_rect(center=pos))
+
+          def wallpaper():
+              s = pg.Surface((160, 90))
+              for y in range(90):
+                  s.fill((18 + y // 3, 24 + y // 4, 70 + y), (0, y, 160, 1))
+              for c, p, r in [((255, 112, 90), (35, 68), 34), ((80, 205, 220), (122, 22), 30), ((150, 90, 235), (100, 82), 38)]:
+                  pg.draw.circle(s, c, p, r)
+              s = pg.transform.smoothscale(pg.transform.smoothscale(s, (32, 18)), (W, H))
+              for i in range(5):
+                  pg.draw.circle(s, (255, 220, 190), (int(W * (.12 + .19 * i)), int(H * (.62 - .11 * math.sin(i * 1.7)))), px(26 + 9 * i), px(5))
+              return s.convert()
+
+          bg = wallpaper()
+          blur = pg.transform.smoothscale(pg.transform.smoothscale(bg, (W // 20, H // 20)), (W, H)).convert()
+
+          def mask(size, radius):
+              m = pg.Surface(size, pg.SRCALPHA)
+              pg.draw.rect(m, (255, 255, 255, 255), m.get_rect(), border_radius=radius)
+              return m
+
+          def glass(rect, radius, tint=34):
+              rect = pg.Rect(rect)
+              area = rect.inflate(px(56), px(56)).clip(bg.get_rect())
+              g = pg.Surface(rect.size, pg.SRCALPHA)
+              # bent rim: a wider slice of the wallpaper squeezed into the shape
+              g.blit(pg.transform.smoothscale(bg.subsurface(area), rect.size), (0, 0))
+              rim = max(4, px(14))
+              inner = rect.inflate(-rim * 2, -rim * 2).clip(bg.get_rect())
+              if inner.w > 0 and inner.h > 0:
+                  core = mask(inner.size, max(1, radius - rim))
+                  core.blit(blur.subsurface(inner), (0, 0), special_flags=pg.BLEND_RGB_MULT)
+                  g.blit(core, (inner.x - rect.x, inner.y - rect.y))
+              veil = pg.Surface(rect.size, pg.SRCALPHA)
+              veil.fill((255, 255, 255, tint))
+              pg.draw.rect(veil, (255, 255, 255, 140), veil.get_rect(), max(1, px(2)), border_radius=radius)
+              g.blit(veil, (0, 0))
+              g.blit(mask(rect.size, radius), (0, 0), special_flags=pg.BLEND_RGBA_MIN)
+              screen.blit(g, rect)
+
+          def read(path, default=''):
+              try:
+                  with open(path) as f: return f.read()
+              except OSError: return default
+
+          def stats():
+              mem = dict(l.split(':') for l in read('/proc/meminfo').splitlines())
+              kb = lambda k: int(mem.get(k, '0 kB').split()[0])
+              temp = int(read('/sys/class/thermal/thermal_zone0/temp', '0')) / 1000
+              up = int(float(read('/proc/uptime', '0').split()[0]))
+              return [f'Temperature  {temp:.0f} C', f'Memory  {(kb("MemTotal") - kb("MemAvailable")) // 1024} of {kb("MemTotal") // 1024} MB', f'Running  {up // 3600} h {up // 60 % 60} min']
+
+          APPS = ['Clock', 'System', 'Power']
+          dock = pg.Rect(0, 0, px(420), px(132)); dock.midbottom = (W // 2, H - px(24))
+          icons = [pg.Rect(dock.x + px(36 + 136 * i), dock.y + px(14), px(76), px(76)) for i in range(3)]
+          card = pg.Rect(0, 0, px(360), px(150)); card.midtop = (W // 2, px(70))
+          panel = pg.Rect(0, 0, px(640), px(360)); panel.center = (W // 2, px(300))
+          off_btn = pg.Rect(panel.x + px(60), panel.y + px(150), px(240), px(90))
+          re_btn = off_btn.move(px(280), 0)
+
+          def icon(i, r):
+              glass(r, px(22), 60)
+              c, w = r.center, max(2, px(5))
+              if i == 0:
+                  pg.draw.circle(screen, 'white', c, px(24), w)
+                  pg.draw.lines(screen, 'white', False, [(c[0], c[1] - px(14)), c, (c[0] + px(11), c[1] + px(6))], w)
+              elif i == 1:
+                  for k, h in enumerate((18, 34, 26)):
+                      pg.draw.rect(screen, 'white', (c[0] + px(-22 + 17 * k), c[1] + px(18 - h), px(10), px(h)), border_radius=px(4))
+              else:
+                  pg.draw.circle(screen, 'white', c, px(22), w)
+                  pg.draw.line(screen, 'white', (c[0], c[1] - px(30)), (c[0], c[1] - px(4)), w)
+
+          clock = pg.time.Clock()
+          app, shown, t, drag, cursor, last = None, None, 0.0, None, None, None
+          while True:
+              dt = clock.tick(60) / 1000
+              for e in pg.event.get():
+                  if e.type == pg.MOUSEBUTTONDOWN and e.button == 1:
+                      cursor = e.pos
+                      hit = next((i for i, r in enumerate(icons) if r.collidepoint(e.pos)), None)
+                      if hit is not None:
+                          app = None if app == hit else hit
+                      elif app is not None:
+                          if not panel.collidepoint(e.pos): app = None
+                          elif app == 2 and off_btn.collidepoint(e.pos): subprocess.run(['systemctl', 'poweroff'])
+                          elif app == 2 and re_btn.collidepoint(e.pos): subprocess.run(['systemctl', 'reboot'])
+                      elif card.collidepoint(e.pos):
+                          drag = (e.pos[0] - card.x, e.pos[1] - card.y)
+                  elif e.type == pg.MOUSEBUTTONUP:
+                      drag = None
+                  elif e.type == pg.MOUSEMOTION:
+                      cursor = e.pos
+                      if drag:
+                          card.topleft = (e.pos[0] - drag[0], e.pos[1] - drag[1])
+                          card.clamp_ip(screen.get_rect())
+                  elif e.type == pg.KEYDOWN:
+                      if e.key == pg.K_ESCAPE: app = None
+                      elif e.key in (pg.K_1, pg.K_2, pg.K_3): app = e.key - pg.K_1
+              if app is not None: shown = app
+              goal = 0.0 if app is None else 1.0
+              t += (goal - t) * min(1, dt * 14)
+              if abs(goal - t) < .01: t = goal
+              state = (app, t, tuple(card), cursor, int(time.time()))
+              if state == last: continue
+              last = state
+
+              screen.blit(bg, (0, 0))
+              if t < 1:
+                  glass(card, px(44))
+                  text(time.strftime('%H:%M'), 110, (card.centerx, card.centery - px(14)))
+                  text(time.strftime('%A, %B %d'), 30, (card.centerx, card.centery + px(46)), 210)
+              glass(dock, px(46))
+              for i, r in enumerate(icons):
+                  icon(i, r)
+                  text(APPS[i], 24, (r.centerx, r.bottom + px(16)))
+              if t > 0:
+                  src = icons[shown]
+                  r = pg.Rect([int(a + (b - a) * t) for a, b in zip(src, panel)])
+                  glass(r, px(40), 46)
+                  if t == 1:
+                      text(APPS[shown], 46, (panel.centerx, panel.y + px(54)))
+                      if shown == 0:
+                          text(time.strftime('%H:%M:%S'), 150, (panel.centerx, panel.centery + px(20)))
+                      elif shown == 1:
+                          for k, line in enumerate(stats()):
+                              text(line, 40, (panel.centerx, panel.y + px(150 + 60 * k)))
+                      else:
+                          for b, label in ((off_btn, 'Shut down'), (re_btn, 'Restart')):
+                              pg.draw.rect(screen, 'white', b, max(1, px(2)), border_radius=px(40))
+                              text(label, 40, b.center)
+              if cursor:
+                  pg.draw.circle(screen, 'white', cursor, px(9))
+                  pg.draw.circle(screen, (40, 40, 60), cursor, px(9), max(1, px(2)))
+              pg.display.flip()
+          PY
+          cat > burntwrk.service <<'UNIT'
+          [Unit]
+          Description=BurntWrk glass shell
+          After=systemd-user-sessions.service
+          Conflicts=getty@tty1.service
+          [Service]
+          Environment=SDL_VIDEODRIVER=kmsdrm TZ=America/Toronto
+          ExecStart=/usr/bin/python3 /opt/burntwrk/shell.py
+          Restart=always
+          RestartSec=2
+          [Install]
+          WantedBy=multi-user.target
+          UNIT
+
+      - name: Build the image
+        run: |
+          set -euxo pipefail
+          sudo apt-get update
+          sudo apt-get install -y parted xz-utils
+          curl -fL https://downloads.raspberrypi.com/raspios_lite_arm64_latest -o base.img.xz
+          xz -d base.img.xz
+          mv base.img burntwrk.img
+          truncate -s +1G burntwrk.img
+          sudo parted -s burntwrk.img resizepart 2 100%
+          LOOP=$(sudo losetup -Pf --show burntwrk.img)
+          sudo e2fsck -fy ${LOOP}p2 || [ $? -le 1 ]
+          sudo resize2fs ${LOOP}p2
+          sudo mount ${LOOP}p2 /mnt
+          sudo mount ${LOOP}p1 /mnt/boot/firmware
+          for d in dev dev/pts proc sys; do sudo mount --bind /$d /mnt/$d; done
+          sudo mv /mnt/etc/resolv.conf /mnt/etc/resolv.conf.orig
+          sudo cp /etc/resolv.conf /mnt/etc/resolv.conf
+          sudo chroot /mnt apt-get update
+          sudo chroot /mnt env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3-pygame libgl1-mesa-dri libegl1 libgles2 libgbm1
+          sudo install -D shell.py /mnt/opt/burntwrk/shell.py
+          sudo install -m 644 burntwrk.service /mnt/etc/systemd/system/burntwrk.service
+          sudo chroot /mnt systemctl enable burntwrk.service
+          sudo chroot /mnt systemctl mask userconfig.service getty@tty1.service
+          sudo sed -i 's/$/ quiet loglevel=3 vt.global_cursor_default=0 video=HDMI-A-1:1280x720@60/' /mnt/boot/firmware/cmdline.txt
+          sudo chroot /mnt apt-get clean
+          sudo rm /mnt/etc/resolv.conf
+          sudo mv /mnt/etc/resolv.conf.orig /mnt/etc/resolv.conf
+          sudo umount -R /mnt
+          sudo losetup -d $LOOP
+          xz -T0 -6 burntwrk.img
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: burntwrk-os
+          path: burntwrk.img.xz
+          compression-level: 0
